@@ -16,6 +16,7 @@ std_input <- swe_mx[is.finite(mx) & mx > 0, .(year = Year, sex = as.character(se
 # 2. Target country-years
 targets <- list(
   list(code = "USA", year = 2015L),
+  list(code = "USA", year = 2020L),
   list(code = "RUS", year = 2000L),
   list(code = "JPN", year = 1970L),
   list(code = "ISL", year = 2015L)

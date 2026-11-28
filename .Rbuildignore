@@ -4,3 +4,4 @@
 ^\.github$
 ^test-diagnostics$
 ^data-raw$
+^todo$

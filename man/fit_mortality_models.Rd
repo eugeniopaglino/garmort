@@ -16,8 +16,9 @@ fit_mortality_models(
   exclude_open = TRUE,
   skip_ages = NULL,
   pred_ages = c(0.2, seq(1.5, 111.5, by = 1)),
-  dof = 10L,
+  dof = 7L,
   basis = "tp",
+  decouple_infant = TRUE,
   min_deaths_for_smooth = 250,
   monotone_age = 50,
   joint_col = NULL,
@@ -60,15 +61,22 @@ defining additional age ranges to exclude from fitting.}
 \item{pred_ages}{Numeric vector of ages used for post-fit plausibility checks
 and default prediction (default `c(0.2, seq(1.5, 111.5, by = 1))`).}
 
-\item{dof}{Integer spline basis dimension for flexible GARM (default `10L`).}
+\item{dof}{Integer upper bound for the spline basis dimension (default `7L`).
+Internally capped relative to the number of fitted age bins
+(`max(4L, floor(0.45 * n_bins))`) to prevent spline ringing.}
 
 \item{basis}{Spline basis type for `mgcv::s()` (default `"tp"`).}
+
+\item{decouple_infant}{Logical. When a group includes a separate `< 1` infant
+bin alongside `1+` bins, decouple infancy using a ridge-penalized random
+effect `s(z_inf, bs = "re")` and restrict the smooth to ages `1+`?
+(default `TRUE`). Automatically disabled for groups without a `< 1` bin.}
 
 \item{min_deaths_for_smooth}{Minimum total deaths required to attempt a smooth
 age term before falling back to Brass (default `250`).}
 
 \item{monotone_age}{Numeric age above which predicted mortality must be
-non-decreasing (default `50`).}
+non-decreasing, and the regime boundary for `garm_two_regime` (default `50`).}
 
 \item{joint_col}{Optional single column name in `by` across which sibling
 strata can share a common smooth age shape (e.g., `"nativity"`).}
@@ -77,8 +85,9 @@ strata can share a common smooth age shape (e.g., `"nativity"`).}
 exclude from joint pooling (e.g., `"total"` or `"Total"`).}
 
 \item{force_models}{Optional `data.table` specifying manual overrides. Must
-contain a `forced_model` column (one of `"garm_flexible"`, `"garm_monotonic"`,
-`"gam_kannisto"`, `"garm_joint"`, `"brass"`) and one or more columns from `by`.}
+contain a `forced_model` column (one of `"garm_two_regime"`,
+`"garm_flexible"`, `"garm_monotonic"`, `"gam_kannisto"`, `"garm_joint"`,
+`"brass"`) and one or more columns from `by`.}
 
 \item{workers}{Integer number of parallel workers (default `1L`). Values > 1
 use `future.apply` with a cross-platform `multisession` plan.}
@@ -91,12 +100,15 @@ An S3 object of class `"garmort_fits"` containing:
   - `fits`: Named list of fitted model objects (one per group).
   - `diagnostics`: `data.table` with per-group model selection and check results.
   - `group_dict`: `data.table` mapping `.grp_id` to `by` columns.
-  - `meta`: List of metadata (`by`, `std_by`, `pred_ages`, `monotone_age`, etc.).
+  - `meta`: List of metadata (`by`, `std_by`, `pred_ages`, `monotone_age`,
+    `decouple_infant`, etc.).
 }
 \description{
 Fits negative binomial relational mortality models to death counts (`Dx`) and
 exposures (`Ex`) against a reference standard, with automated BIC selection,
-post-fit demographic plausibility checks (non-decreasing mortality past
-`monotone_age`), optional joint shared-shape pooling across sibling strata,
-manual model overrides, and cross-platform parallel execution.
+infant boundary decoupling via ridge-penalized random effects, two-regime
+smoothing across `monotone_age`, post-fit demographic plausibility checks
+(non-decreasing mortality past `monotone_age`), optional joint shared-shape
+pooling across sibling strata, manual model overrides, and cross-platform
+parallel execution.
 }

@@ -21,7 +21,7 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
   )
   expect_true(all(std_res$diagnostics$monotone_ok))
   
-  # Fit across all 4 country-years x 3 sexes (12 series) simultaneously
+  # Fit across all country-years x 3 sexes simultaneously (automatic selection)
   fits <- fit_mortality_models(
     data = hmd$abridged,
     standard = std_res$standard,
@@ -32,7 +32,8 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
     ex_col = "Ex",
     compute_midpoints = TRUE,
     exclude_open = TRUE,
-    pred_ages = pred_1y
+    pred_ages = pred_1y,
+    progress = FALSE
   )
   
   # Every reconstructed curve must obey 50+ monotonicity
@@ -44,7 +45,8 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
     standard = std_res$standard,
     pred_ages = pred_1y,
     n_sim = 300L,
-    seed = 42L
+    seed = 42L,
+    progress = FALSE
   )
   
   est <- copy(preds$estimates)
@@ -59,7 +61,8 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
     preds$simulations,
     by = c("country", "year", "sex"),
     max_abridged_age = 85,
-    radix = 1
+    radix = 1,
+    progress = FALSE
   )
   s_sum <- sim_lt$single_year_summary
   
@@ -69,7 +72,7 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
     file.path(get_test_plot_dir(), "hmd_ci_diagnostics.rds")
   )
   
-  # Verify credible interval ordering with informative failure output
+  # Verify credible interval ordering with floating-point tolerance
   tol <- 1e-12
   bad_mx <- s_sum[!(mx_l95 <= mx_mean + tol & mx_mean <= mx_u95 + tol)]
   expect_equal(
@@ -94,29 +97,46 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
   tot <- comp[sex == "Total"]
   
   # 1. Life expectancy at birth (e0) and age 60 (e60)
-  e0_err <- tot[age == 0, .(err = abs(ex_s - ex_true)), by = country]
-  expect_lt(e0_err[country == "USA"]$err, 0.35)
-  expect_lt(e0_err[country == "RUS"]$err, 0.35)
-  expect_lt(e0_err[country == "JPN"]$err, 0.35)
-  expect_lt(e0_err[country == "ISL"]$err, 0.60)
+  e0_err <- tot[age == 0, .(err = abs(ex_s - ex_true)), by = .(country, year)]
+  expect_lt(e0_err[country == "USA" & year == 2015L]$err, 0.35)
+  expect_lt(e0_err[country == "RUS" & year == 2000L]$err, 0.35)
+  expect_lt(e0_err[country == "JPN" & year == 1970L]$err, 0.35)
+  expect_lt(e0_err[country == "ISL" & year == 2015L]$err, 0.60)
   
-  e60_err <- tot[age == 60, .(err = abs(ex_s - ex_true)), by = country]
+  e60_err <- tot[age == 60, .(err = abs(ex_s - ex_true)), by = .(country, year)]
   expect_lt(max(e60_err$err), 0.35)
   
   # 2. Single-year log-rate median absolute error across ages 1-84
   rate_err <- tot[age %between% c(1L, 84L) & mx_true > 0,
                   .(med_log_err = median(abs(log(mx_s) - log(mx_true)))),
-                  by = country]
-  expect_lt(rate_err[country == "USA"]$med_log_err, 0.05)
-  expect_lt(rate_err[country == "RUS"]$med_log_err, 0.06)
-  expect_lt(rate_err[country == "JPN"]$med_log_err, 0.06)
-  expect_lt(rate_err[country == "ISL"]$med_log_err, 0.25)
+                  by = .(country, year)]
+  expect_lt(rate_err[country == "USA" & year == 2015L]$med_log_err, 0.05)
+  expect_lt(rate_err[country == "RUS" & year == 2000L]$med_log_err, 0.06)
+  expect_lt(rate_err[country == "JPN" & year == 1970L]$med_log_err, 0.06)
+  expect_lt(rate_err[country == "ISL" & year == 2015L]$med_log_err, 0.25)
   
-  # 3. Save diagnostic PDFs with 95% credible interval ribbons
+  # Additional stress-test checks for USA 2020 (acute pandemic + working-age shock)
+  if (nrow(comp[country == "USA" & year == 2020L]) > 0L) {
+    expect_lt(e0_err[country == "USA" & year == 2020L]$err, 0.35)
+    expect_lt(rate_err[country == "USA" & year == 2020L]$med_log_err, 0.06)
+    
+    # Specifically verify 2020 Male e1 is free of spline-ringing distortion
+    usa20_m_e1 <- comp[country == "USA" & year == 2020L & sex == "Male" & age == 1L]
+    expect_lt(abs(usa20_m_e1$ex_s - usa20_m_e1$ex_true), 0.35)
+  }
+  
+  # 3. Save diagnostic PDFs (auto-selected fits + cross-model comparison)
   if (requireNamespace("ggplot2", quietly = TRUE)) {
     plot_dir <- get_test_plot_dir()
+    series_levels <- unique(hmd$abridged[order(country, year), paste(country, year)])
     
-    obs_plot <- copy(hmd$abridged)
+    add_series <- function(d) {
+      d <- copy(d)
+      d[, series := factor(paste(country, year), levels = series_levels)]
+      d
+    }
+    
+    obs_plot <- add_series(hmd$abridged)
     obs_plot[, c("x", "is_open") := {
       iv <- compute_age_intervals(age)
       idx <- match(age, iv$age)
@@ -124,26 +144,26 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
     }, by = .(country, year, sex)]
     obs_plot[, mx_obs := Dx / Ex]
     
-    diag_labels <- fits$diagnostics[, .(
-      country, year, sex,
+    diag_labels <- add_series(fits$diagnostics)[, .(
+      series, sex,
       label = paste0("Model: ", selected_model, " (deaths=", round(total_deaths), ")")
     )]
     
-    comp_plot <- copy(comp)
+    est_plot   <- add_series(preds$estimates)
+    comp_plot  <- add_series(comp)
     comp_plot[, x := fifelse(age == 0L, 0.2, age + 0.5)]
-    
-    s_sum_plot <- copy(s_sum)
+    s_sum_plot <- add_series(s_sum)
     s_sum_plot[, x_mid := fifelse(x == 0L, 0.2, x + 0.5)]
     
-    # Plot A: Log-mortality rates + 95% CI ribbon
+    # Plot A: Log-mortality rates + 95% CI ribbon (Auto-Selected Model)
     p_mx <- ggplot2::ggplot() +
       ggplot2::geom_ribbon(
-        data = s_sum_plot,
+        data = s_sum_plot[mx_l95 > 0 & mx_u95 > 0],
         ggplot2::aes(x = x_mid, ymin = log(mx_l95), ymax = log(mx_u95), fill = "95% Credible Interval"),
         alpha = 0.35
       ) +
       ggplot2::geom_line(
-        data = preds$estimates,
+        data = est_plot[mx_std > 0],
         ggplot2::aes(x = x, y = log(mx_std), color = "Standard"),
         linetype = "dotted", linewidth = 0.8
       ) +
@@ -153,7 +173,7 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
         linetype = "dashed", linewidth = 0.8
       ) +
       ggplot2::geom_line(
-        data = preds$estimates,
+        data = est_plot[mx_s > 0],
         ggplot2::aes(x = x, y = log(mx_s), color = "Modeled 1x1"),
         linewidth = 0.9
       ) +
@@ -165,9 +185,9 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
       ggplot2::geom_text(
         data = diag_labels,
         ggplot2::aes(x = 5, y = -0.5, label = label),
-        hjust = 0, vjust = 1, size = 3, color = "grey20"
+        hjust = 0, vjust = 1, size = 2.9, color = "grey20"
       ) +
-      ggplot2::facet_grid(country ~ sex) +
+      ggplot2::facet_grid(series ~ sex) +
       ggplot2::scale_fill_manual(values = c("95% Credible Interval" = "#E29595")) +
       ggplot2::scale_shape_manual(
         values = c("FALSE" = 16, "TRUE" = 1),
@@ -183,37 +203,37 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
       ggplot2::theme_minimal(base_size = 11) +
       ggplot2::theme(legend.position = "bottom")
     
-    grDevices::pdf(file.path(plot_dir, "hmd_log_mx_fit.pdf"), width = 12, height = 10)
+    grDevices::pdf(file.path(plot_dir, "hmd_log_mx_fit.pdf"), width = 12, height = 11)
     print(p_mx)
     grDevices::dev.off()
     
-    # Plot B: Remaining life expectancy (ex) + 95% CI ribbon
-    e0_labels <- comp[age == 0, .(
+    # Plot B: Remaining life expectancy (ex) + 95% CI ribbon (Auto-Selected Model)
+    e0_labels <- comp_plot[age == 0L, .(
       label = sprintf("e0 diff: %+.2f yrs", ex_s - ex_true)
-    ), by = .(country, year, sex)]
+    ), by = .(series, sex)]
     
     p_ex <- ggplot2::ggplot() +
       ggplot2::geom_ribbon(
-        data = s_sum[x <= 100],
+        data = s_sum_plot[x <= 100],
         ggplot2::aes(x = x, ymin = ex_l95, ymax = ex_u95, fill = "95% Credible Interval"),
         alpha = 0.35
       ) +
       ggplot2::geom_line(
-        data = comp[age <= 100],
+        data = comp_plot[age <= 100],
         ggplot2::aes(x = age, y = ex_true, color = "True 1x1 HMD"),
         linetype = "dashed", linewidth = 0.9
       ) +
       ggplot2::geom_line(
-        data = comp[age <= 100],
+        data = comp_plot[age <= 100],
         ggplot2::aes(x = age, y = ex_s, color = "Modeled 1x1"),
         linewidth = 0.9
       ) +
       ggplot2::geom_text(
         data = e0_labels,
         ggplot2::aes(x = 58, y = 78, label = label),
-        hjust = 0, size = 3.2, color = "grey20"
+        hjust = 0, size = 3.1, color = "grey20"
       ) +
-      ggplot2::facet_grid(country ~ sex) +
+      ggplot2::facet_grid(series ~ sex) +
       ggplot2::scale_fill_manual(values = c("95% Credible Interval" = "#E29595")) +
       ggplot2::scale_color_manual(
         values = c("Modeled 1x1" = "#B22222", "True 1x1 HMD" = "black")
@@ -225,8 +245,205 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
       ggplot2::theme_minimal(base_size = 11) +
       ggplot2::theme(legend.position = "bottom")
     
-    grDevices::pdf(file.path(plot_dir, "hmd_ex_comparison.pdf"), width = 12, height = 10)
+    grDevices::pdf(file.path(plot_dir, "hmd_ex_comparison.pdf"), width = 12, height = 11)
     print(p_ex)
+    grDevices::dev.off()
+    
+    # =========================================================================
+    # Plot C: Cross-Model Diagnostic Comparison (hmd_model_comparison.pdf)
+    # =========================================================================
+    model_list <- c("garm_two_regime", "garm_flexible", "gam_kannisto",
+                    "garm_monotonic", "brass")
+    all_keys <- unique(hmd$abridged[, .(country, year, sex)])
+    auto_map <- fits$diagnostics[, .(country, year, sex, auto_model = selected_model)]
+    
+    mod_est_list  <- vector("list", length(model_list))
+    mod_lt_list   <- vector("list", length(model_list))
+    mod_diag_list <- vector("list", length(model_list))
+    
+    for (idx in seq_along(model_list)) {
+      m_name <- model_list[idx]
+      fm_dt <- copy(all_keys)[, forced_model := m_name]
+      
+      f_m <- fit_mortality_models(
+        data = hmd$abridged,
+        standard = std_res$standard,
+        by = c("country", "year", "sex"),
+        std_by = "sex",
+        age_col = "age",
+        dx_col = "Dx",
+        ex_col = "Ex",
+        compute_midpoints = TRUE,
+        exclude_open = TRUE,
+        pred_ages = pred_1y,
+        force_models = fm_dt,
+        progress = FALSE
+      )
+      
+      p_m <- predict_mortality_rates(
+        f_m,
+        standard = std_res$standard,
+        pred_ages = pred_1y,
+        n_sim = 0L,
+        progress = FALSE
+      )
+      
+      e_m <- copy(p_m$estimates)
+      e_m[, `:=`(
+        model = m_name,
+        age   = fifelse(x == 0.2, 0L, as.integer(floor(x)))
+      )]
+      lt_m <- lt_single(e_m, age_col = "age", mx_col = "mx_s",
+                        by = c("country", "year", "sex"), radix = 1)
+      lt_m[, model := m_name]
+      
+      d_m <- copy(f_m$diagnostics)
+      d_m[, model := m_name]
+      
+      mod_est_list[[idx]]  <- e_m
+      mod_lt_list[[idx]]   <- lt_m
+      mod_diag_list[[idx]] <- d_m
+    }
+    
+    mod_est  <- add_series(rbindlist(mod_est_list, use.names = TRUE))
+    mod_lt   <- add_series(rbindlist(mod_lt_list, use.names = TRUE))
+    mod_diag <- add_series(rbindlist(mod_diag_list, use.names = TRUE))
+    
+    mod_est[, model := factor(model, levels = model_list)]
+    mod_lt[, model := factor(model, levels = model_list)]
+    mod_diag[, model := factor(model, levels = model_list)]
+    
+    mod_comp <- merge(
+      mod_lt[, .(country, year, sex, series, model, age, mx_s = mx, ex_s = ex)],
+      hmd$truth_1y[, .(country, year, sex, age, mx_true, ex_true)],
+      by = c("country", "year", "sex", "age")
+    )
+    mod_comp[, x := fifelse(age == 0L, 0.2, age + 0.5)]
+    
+    # Build per-panel annotation (e0 diff, e1 diff, EDF, BIC, monotonicity, [AUTO])
+    err_summary <- mod_comp[age %in% c(0L, 1L), .(
+      e0_diff = ex_s[age == 0L] - ex_true[age == 0L],
+      e1_diff = ex_s[age == 1L] - ex_true[age == 1L]
+    ), by = .(country, year, sex, series, model)]
+    
+    panel_info <- merge(
+      mod_diag[, .(country, year, sex, series, model, bic, edf, monotone_ok)],
+      err_summary,
+      by = c("country", "year", "sex", "series", "model"),
+      all.x = TRUE
+    )
+    panel_info <- merge(panel_info, auto_map, by = c("country", "year", "sex"), all.x = TRUE)
+    panel_info[, label := sprintf(
+      "e0:%+.2f | e1:%+.2f | edf:%.1f | mono:%s%s",
+      e0_diff, e1_diff, edf,
+      fifelse(isTRUE(monotone_ok) | monotone_ok == TRUE, "OK", "FAIL"),
+      fifelse(as.character(model) == auto_model, " [AUTO]", "")
+    )]
+    
+    model_colors <- c(
+      "garm_two_regime" = "#1b9e77",
+      "garm_flexible"   = "#d95f02",
+      "gam_kannisto"    = "#7570b3",
+      "garm_monotonic"  = "#e7298a",
+      "brass"           = "#666666"
+    )
+    
+    grDevices::pdf(file.path(plot_dir, "hmd_model_comparison.pdf"), width = 12, height = 11)
+    
+    # Pages 1..K: One page per test dataset (model ~ sex)
+    for (ser in series_levels) {
+      sub_est  <- mod_est[series == ser & mx_s > 0]
+      sub_true <- comp_plot[series == ser & mx_true > 0]
+      sub_obs  <- obs_plot[series == ser & mx_obs > 0]
+      sub_lbl  <- panel_info[series == ser]
+      
+      p_ser <- ggplot2::ggplot() +
+        ggplot2::geom_line(
+          data = sub_est[mx_std > 0],
+          ggplot2::aes(x = x, y = log(mx_std)),
+          color = "grey65", linetype = "dotted", linewidth = 0.7
+        ) +
+        ggplot2::geom_line(
+          data = sub_true,
+          ggplot2::aes(x = x, y = log(mx_true)),
+          color = "black", linetype = "dashed", linewidth = 0.7
+        ) +
+        ggplot2::geom_line(
+          data = sub_est,
+          ggplot2::aes(x = x, y = log(mx_s), color = model),
+          linewidth = 0.9
+        ) +
+        ggplot2::geom_point(
+          data = sub_obs,
+          ggplot2::aes(x = x, y = log(mx_obs), shape = is_open),
+          color = "black", size = 1.4, alpha = 0.75
+        ) +
+        ggplot2::geom_text(
+          data = sub_lbl,
+          ggplot2::aes(x = 2, y = -0.3, label = label),
+          hjust = 0, vjust = 1, size = 2.7, color = "grey15"
+        ) +
+        ggplot2::facet_grid(model ~ sex) +
+        ggplot2::scale_color_manual(values = model_colors, guide = "none") +
+        ggplot2::scale_shape_manual(
+          values = c("FALSE" = 16, "TRUE" = 1),
+          labels = c("FALSE" = "Fitted Abridged", "TRUE" = "Excluded Open (85+)")
+        ) +
+        ggplot2::labs(
+          title = paste("Model Comparison on HMD Series:", ser),
+          subtitle = "Colored solid = Modeled | Dashed black = True 1x1 HMD | Dotted grey = Standard",
+          x = "Age", y = "log(mx)", shape = NULL
+        ) +
+        ggplot2::theme_minimal(base_size = 11) +
+        ggplot2::theme(legend.position = "bottom")
+      
+      print(p_ser)
+    }
+    
+    # Residual overlay page: log(mx_s) - log(mx_true) across ages 0-90
+    res_dt <- mod_comp[age <= 90L & mx_s > 0 & mx_true > 0]
+    res_dt[, log_resid := log(mx_s) - log(mx_true)]
+    
+    p_resid <- ggplot2::ggplot(res_dt, ggplot2::aes(x = age, y = log_resid, color = model)) +
+      ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+      ggplot2::geom_vline(xintercept = 50, linetype = "dotted", color = "grey55") +
+      ggplot2::geom_line(linewidth = 0.75, alpha = 0.9) +
+      ggplot2::facet_grid(series ~ sex, scales = "free_y") +
+      ggplot2::scale_color_manual(values = model_colors) +
+      ggplot2::labs(
+        title = "Log-Mortality Residuals by Model: log(mx_modeled) - log(mx_true)",
+        subtitle = "Ages 0-90; vertical dotted line marks age 50 regime boundary",
+        x = "Exact Age", y = "Log-Rate Residual", color = "Model"
+      ) +
+      ggplot2::theme_minimal(base_size = 11) +
+      ggplot2::theme(legend.position = "bottom")
+    
+    print(p_resid)
+    
+    # Summary dot-plot page: e0 and e1 reconstruction errors by model
+    err_long <- melt(
+      err_summary,
+      id.vars = c("series", "sex", "model"),
+      measure.vars = c("e0_diff", "e1_diff"),
+      variable.name = "metric",
+      value.name = "error_yrs"
+    )
+    err_long[, metric := fifelse(metric == "e0_diff", "e0 Error (Years)", "e1 Error (Years)")]
+    
+    p_err <- ggplot2::ggplot(err_long, ggplot2::aes(x = error_yrs, y = model, color = model, shape = metric)) +
+      ggplot2::geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
+      ggplot2::geom_point(size = 2.6, position = ggplot2::position_dodge(width = 0.35)) +
+      ggplot2::facet_grid(series ~ sex, scales = "free_x") +
+      ggplot2::scale_color_manual(values = model_colors, guide = "none") +
+      ggplot2::scale_shape_manual(values = c("e0 Error (Years)" = 16, "e1 Error (Years)" = 17)) +
+      ggplot2::labs(
+        title = "Life Expectancy Reconstruction Error (Modeled - True HMD) Across Candidate Models",
+        x = "Error in Years (Modeled - True)", y = NULL, shape = NULL
+      ) +
+      ggplot2::theme_minimal(base_size = 11) +
+      ggplot2::theme(legend.position = "bottom")
+    
+    print(p_err)
     grDevices::dev.off()
   }
 })
