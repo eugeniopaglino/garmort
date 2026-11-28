@@ -1,6 +1,6 @@
 Package: garmort
 Title: Relational GAM Mortality Modeling and Life Table Estimation
-Version: 0.1.0
+Version: 0.2.0
 Authors@R: person(
     given = "Eugenio",
     family = "Paglino",
