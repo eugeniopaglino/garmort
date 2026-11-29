@@ -12,8 +12,8 @@ build_standard(
   pred_ages = sort(unique(c(0.2, 3, seq(1.5, 111.5, by = 1)))),
   k = 30L,
   kannisto = TRUE,
-  kannisto_fit_ages = c(80, 105),
-  kannisto_blend_ages = c(100, 105),
+  kannisto_fit_ages = c(80, 95),
+  kannisto_blend_ages = c(90, 100),
   monotone_age = 50
 )
 }
@@ -28,13 +28,13 @@ build_standard(
 
 \item{pred_ages}{Numeric vector of ages to predict on (default `sort(unique(c(0.2, 3, seq(1.5, 111.5, by = 1))))`).}
 
-\item{k}{Integer spline basis dimension for the GAM (default 30).}
+\item{k}{Integer spline basis dimension for the GAM on ages 1+ (default 30).}
 
 \item{kannisto}{Logical. Apply Kannisto extrapolation and blending at high ages? (default TRUE).}
 
-\item{kannisto_fit_ages}{Numeric length-2 vector for Kannisto fit window (default `c(80, 105)`).}
+\item{kannisto_fit_ages}{Numeric length-2 vector for Kannisto fit window (default `c(80, 95)`).}
 
-\item{kannisto_blend_ages}{Numeric length-2 vector for linear blending window (default `c(100, 105)`).}
+\item{kannisto_blend_ages}{Numeric length-2 vector for C1 cubic blending window (default `c(90, 100)`).}
 
 \item{monotone_age}{Numeric age above which predicted rates must be non-decreasing (default 50).}
 }
@@ -45,6 +45,7 @@ A list with:
 }
 \description{
 Smooths reference mortality rates (e.g., from HMD) over age by group,
-optionally applies Kannisto old-age extrapolation and blending, and verifies
-that mortality is non-decreasing past `monotone_age`.
+preserving infant mortality (< 1) without spline boundary distortion,
+optionally applying C1-blended Kannisto old-age extrapolation, and enforcing
+non-decreasing mortality past `monotone_age` without degrading younger ages.
 }

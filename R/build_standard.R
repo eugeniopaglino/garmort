@@ -1,25 +1,26 @@
 #' Build a Smoothed Reference Mortality Standard
 #'
 #' Smooths reference mortality rates (e.g., from HMD) over age by group,
-#' optionally applies Kannisto old-age extrapolation and blending, and verifies
-#' that mortality is non-decreasing past `monotone_age`.
+#' preserving infant mortality (< 1) without spline boundary distortion,
+#' optionally applying C1-blended Kannisto old-age extrapolation, and enforcing
+#' non-decreasing mortality past `monotone_age` without degrading younger ages.
 #'
 #' @param data A `data.table` (or data.frame) containing reference mortality rates.
 #' @param age_col Name of the numeric age column (default `"x"`).
 #' @param mx_col Name of the mortality rate column (default `"mx"`).
 #' @param by Optional character vector of grouping columns (e.g., `"sex"` or `c("year", "sex")`).
 #' @param pred_ages Numeric vector of ages to predict on (default `sort(unique(c(0.2, 3, seq(1.5, 111.5, by = 1))))`).
-#' @param k Integer spline basis dimension for the GAM (default 30).
+#' @param k Integer spline basis dimension for the GAM on ages 1+ (default 30).
 #' @param kannisto Logical. Apply Kannisto extrapolation and blending at high ages? (default TRUE).
-#' @param kannisto_fit_ages Numeric length-2 vector for Kannisto fit window (default `c(80, 105)`).
-#' @param kannisto_blend_ages Numeric length-2 vector for linear blending window (default `c(100, 105)`).
+#' @param kannisto_fit_ages Numeric length-2 vector for Kannisto fit window (default `c(80, 95)`).
+#' @param kannisto_blend_ages Numeric length-2 vector for C1 cubic blending window (default `c(90, 100)`).
 #' @param monotone_age Numeric age above which predicted rates must be non-decreasing (default 50).
 #' @return A list with:
 #'   - `standard`: `data.table` with grouping columns, `x`, `mx_std`, `log_mx_std`.
 #'   - `diagnostics`: `data.table` with per-group method used and monotonicity check results.
-#' @importFrom data.table as.data.table copy rbindlist setnames fcase
+#' @importFrom data.table as.data.table copy rbindlist setnames
 #' @importFrom mgcv gam s
-#' @importFrom stats lm predict qlogis plogis isoreg
+#' @importFrom stats lm predict qlogis plogis isoreg approx coef
 #' @export
 build_standard <- function(data,
                            age_col = "x",
@@ -28,8 +29,8 @@ build_standard <- function(data,
                            pred_ages = sort(unique(c(0.2, 3, seq(1.5, 111.5, by = 1)))),
                            k = 30L,
                            kannisto = TRUE,
-                           kannisto_fit_ages = c(80, 105),
-                           kannisto_blend_ages = c(100, 105),
+                           kannisto_fit_ages = c(80, 95),
+                           kannisto_blend_ages = c(90, 100),
                            monotone_age = 50) {
   dt <- data.table::copy(data.table::as.data.table(data))
   if (!age_col %in% names(dt)) stop("Column `", age_col, "` not found in `data`.")
@@ -48,74 +49,139 @@ build_standard <- function(data,
   }
   
   fit_one_std <- function(sub_dt) {
-    k_use <- min(as.integer(k), length(unique(sub_dt$.x)) - 2L)
+    has_inf <- any(sub_dt$.x < 1) && any(sub_dt$.x >= 1)
+    fit_dt <- if (has_inf) sub_dt[.x >= 1] else sub_dt
+    
+    # Exclude noisy centenarian points past the Kannisto blend ceiling from the GAM fit
+    if (isTRUE(kannisto)) {
+      upper_fit <- max(kannisto_fit_ages[2], kannisto_blend_ages[2])
+      fit_sub <- fit_dt[.x <= upper_fit]
+      if (length(unique(fit_sub$.x)) >= 10L) fit_dt <- fit_sub
+    }
+    
+    n_unique <- length(unique(fit_dt$.x))
+    k_use <- min(as.integer(k), max(4L, n_unique - 2L))
     method_used <- "gam_tp"
     
     fit <- mgcv::gam(.log_mx ~ s(.x, k = k_use, bs = "tp"),
-                     data = sub_dt, method = "REML")
-    pred_dt <- data.table::data.table(.x = pred_ages)
+                     data = fit_dt, method = "REML")
+    
+    pred_dt <- data.table::data.table(.x = as.numeric(pred_ages))
     pred_dt[, log_mx_smooth := as.numeric(stats::predict(fit, newdata = pred_dt))]
     
-    # Check monotonicity past monotone_age on smoothed curve
-    chk <- check_monotonicity(pred_dt$.x, pred_dt$log_mx_smooth, min_age = monotone_age)
+    # Preserve observed reference infant mortality (< 1) without spline distortion
+    if (has_inf && any(pred_dt$.x < 1)) {
+      inf_obs <- sub_dt[.x < 1, .(.log_mx = mean(.log_mx)), by = .x][order(.x)]
+      x1_min  <- min(fit_dt$.x)
+      y1_min  <- as.numeric(stats::predict(fit, newdata = data.table::data.table(.x = x1_min)))
+      inf_idx <- which(pred_dt$.x < 1)
+      pred_inf <- stats::approx(
+        x = c(inf_obs$.x, x1_min),
+        y = c(inf_obs$.log_mx, y1_min),
+        xout = pred_dt$.x[inf_idx],
+        rule = 2
+      )$y
+      pred_dt[inf_idx, log_mx_smooth := pred_inf]
+    }
+    
+    # Helper: apply C1-smooth Kannisto extrapolation & blending from a fitted GAM
+    apply_kannisto <- function(log_mx_vec, gam_mod) {
+      mx_sm <- exp(log_mx_vec)
+      if (!isTRUE(kannisto)) return(mx_sm)
+      
+      k_lo <- kannisto_fit_ages[1]
+      k_hi <- kannisto_fit_ages[2]
+      if (max(fit_dt$.x) < k_lo + 4) return(mx_sm)
+      
+      k_eval_hi <- min(k_hi, max(fit_dt$.x))
+      k_grid <- seq(k_lo, k_eval_hi, by = 1)
+      if (length(k_grid) < 5L) return(mx_sm)
+      
+      k_log_mx <- as.numeric(stats::predict(gam_mod, newdata = data.table::data.table(.x = k_grid)))
+      k_mx_cap <- pmin(pmax(exp(k_log_mx), 1e-6), 0.999)
+      mod_k <- stats::lm(stats::qlogis(k_mx_cap) ~ I(k_grid - k_lo))
+      
+      if (!is.finite(stats::coef(mod_k)[2]) || stats::coef(mod_k)[2] <= 0) {
+        return(mx_sm)
+      }
+      
+      hi_idx <- which(pred_dt$.x >= k_lo)
+      if (length(hi_idx) == 0L) return(mx_sm)
+      
+      mx_k <- rep(NA_real_, nrow(pred_dt))
+      mx_k[hi_idx] <- stats::plogis(
+        stats::coef(mod_k)[1] + stats::coef(mod_k)[2] * (pred_dt$.x[hi_idx] - k_lo)
+      )
+      
+      b1 <- kannisto_blend_ages[1]
+      b2 <- kannisto_blend_ages[2]
+      t_k <- if (b2 > b1) {
+        pmin(1, pmax(0, (pred_dt$.x - b1) / (b2 - b1)))
+      } else {
+        as.numeric(pred_dt$.x >= b1)
+      }
+      w_k_vec <- t_k^2 * (3 - 2 * t_k)
+      
+      mx_out <- mx_sm
+      blend_idx <- which(w_k_vec > 0 & w_k_vec < 1)
+      full_idx  <- which(w_k_vec == 1)
+      if (length(blend_idx) > 0L) {
+        mx_out[blend_idx] <- (1 - w_k_vec[blend_idx]) * mx_sm[blend_idx] +
+          w_k_vec[blend_idx] * mx_k[blend_idx]
+      }
+      if (length(full_idx) > 0L) {
+        mx_out[full_idx] <- mx_k[full_idx]
+      }
+      mx_out
+    }
+    
+    mx_final <- apply_kannisto(pred_dt$log_mx_smooth, fit)
+    log_mx_final <- log(mx_final)
+    
+    # Check monotonicity past monotone_age AFTER Kannisto tail replacement
+    chk <- check_monotonicity(pred_dt$.x, log_mx_final, min_age = monotone_age)
     
     if (!chk$ok) {
-      # Fallback 1: lower-k penalized GAM
-      k_low <- max(6L, as.integer(k_use / 3))
-      fit_low <- mgcv::gam(.log_mx ~ s(.x, k = k_low, bs = "tp"),
-                           data = sub_dt, method = "REML")
-      pred_low <- as.numeric(stats::predict(fit_low, newdata = pred_dt))
-      chk_low <- check_monotonicity(pred_dt$.x, pred_low, min_age = monotone_age)
-      
-      if (chk_low$ok) {
-        pred_dt[, log_mx_smooth := pred_low]
-        method_used <- "gam_tp_low_k"
-        chk <- chk_low
-      } else {
-        # Fallback 2: isotonic non-decreasing projection on >= monotone_age
-        pred_dt[, log_mx_smooth := pred_low]
-        idx_hi <- which(pred_dt$.x >= monotone_age)
-        if (length(idx_hi) >= 2L) {
-          ord_hi <- idx_hi[order(pred_dt$.x[idx_hi])]
-          iso <- stats::isoreg(pred_dt$log_mx_smooth[ord_hi])
-          pred_dt[ord_hi, log_mx_smooth := iso$yf]
+      # Fallback 1: Localized low-k smooth strictly on >= monotone_age (preserves 0-49 intact)
+      old_dt <- fit_dt[.x >= (monotone_age - 5)]
+      if (length(unique(old_dt$.x)) >= 6L) {
+        k_old <- max(4L, min(8L, as.integer(floor(length(unique(old_dt$.x)) / 4))))
+        fit_old <- tryCatch(
+          mgcv::gam(.log_mx ~ s(.x, k = k_old, bs = "tp"), data = old_dt, method = "REML"),
+          error = function(e) NULL
+        )
+        if (!is.null(fit_old)) {
+          log_old_pred <- as.numeric(stats::predict(fit_old, newdata = pred_dt))
+          t_m <- pmin(1, pmax(0, (pred_dt$.x - (monotone_age - 5)) / 5))
+          w_m <- t_m^2 * (3 - 2 * t_m)
+          log_merged <- (1 - w_m) * pred_dt$log_mx_smooth + w_m * log_old_pred
+          
+          mx_old_final <- apply_kannisto(log_merged, fit_old)
+          log_old_final <- log(mx_old_final)
+          chk_old <- check_monotonicity(pred_dt$.x, log_old_final, min_age = monotone_age)
+          if (chk_old$ok) {
+            log_mx_final <- log_old_final
+            mx_final <- mx_old_final
+            method_used <- "gam_tp_old_smooth"
+            chk <- chk_old
+          }
         }
-        method_used <- "gam_tp_low_k_isoreg"
-        chk <- check_monotonicity(pred_dt$.x, pred_dt$log_mx_smooth, min_age = monotone_age)
       }
     }
     
-    pred_dt[, mx_smooth := exp(log_mx_smooth)]
-    
-    # Optional Kannisto extrapolation & blending
-    if (isTRUE(kannisto)) {
-      fit_k <- pred_dt[.x >= kannisto_fit_ages[1] & .x <= kannisto_fit_ages[2]]
-      if (nrow(fit_k) >= 5L) {
-        fit_k[, mx_cap := pmin(pmax(mx_smooth, 1e-6), 0.999)]
-        mod_k <- stats::lm(stats::qlogis(mx_cap) ~ I(.x - kannisto_fit_ages[1]), data = fit_k)
-        pred_dt[.x >= kannisto_fit_ages[1],
-                mx_kannisto := stats::plogis(stats::predict(mod_k, newdata = .SD))]
-        
-        b1 <- kannisto_blend_ages[1]
-        b2 <- kannisto_blend_ages[2]
-        pred_dt[, w_k := data.table::fcase(
-          .x < b1, 0,
-          .x >= b1 & .x < b2, (.x - b1) / (b2 - b1),
-          default = 1
-        )]
-        pred_dt[, mx_std := data.table::fcase(
-          w_k == 0, mx_smooth,
-          w_k == 1, mx_kannisto,
-          default = (1 - w_k) * mx_smooth + w_k * mx_kannisto
-        )]
-      } else {
-        pred_dt[, mx_std := mx_smooth]
+    if (!chk$ok) {
+      # Fallback 2: Isotonic projection strictly on >= monotone_age
+      idx_hi <- which(pred_dt$.x >= monotone_age)
+      if (length(idx_hi) >= 2L) {
+        ord_hi <- idx_hi[order(pred_dt$.x[idx_hi])]
+        iso <- stats::isoreg(log_mx_final[ord_hi])
+        log_mx_final[ord_hi] <- iso$yf
+        mx_final <- exp(log_mx_final)
       }
-    } else {
-      pred_dt[, mx_std := mx_smooth]
+      method_used <- "gam_tp_isoreg"
     }
     
-    pred_dt[, log_mx_std := log(mx_std)]
+    pred_dt[, `:=`(mx_std = mx_final, log_mx_std = log_mx_final)]
     final_chk <- check_monotonicity(pred_dt$.x, pred_dt$log_mx_std, min_age = monotone_age)
     
     list(
