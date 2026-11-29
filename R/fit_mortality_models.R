@@ -15,9 +15,11 @@ add_age_regime_vars <- function(dt, split_age = 50, decouple_infant = TRUE,
   w_y <- 1 - w_o
   
   if (isTRUE(decouple_infant) && x1_anchor > x0_anchor) {
-    span <- x1_anchor - x0_anchor
-    # Quadratic ramp: 1 at x0_anchor, 0 at x1_anchor with ZERO slope at x1_anchor
-    u_inf <- pmin(1, pmax(0, (x1_anchor - dt$x) / span))
+    # Confine the infant offset to [x0_anchor, 1.0] so age-0 selection (e.g.,
+    # low foreign-born perinatal mortality) does not bleed into ages 1-2
+    inf_end <- min(1.0, x1_anchor)
+    span <- inf_end - x0_anchor
+    u_inf <- if (span > 0) pmin(1, pmax(0, (inf_end - dt$x) / span)) else as.numeric(dt$x < 1)
     dt[, `:=`(
       z_inf   = u_inf^2,
       w_1p    = 1,
