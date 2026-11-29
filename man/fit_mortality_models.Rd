@@ -20,7 +20,10 @@ fit_mortality_models(
   basis = "tp",
   decouple_infant = TRUE,
   infant_sp = 2,
+  check_infant = TRUE,
+  min_infant_drop = 0.5,
   min_deaths_for_smooth = 250,
+  min_young_deaths = 50,
   monotone_age = 50,
   joint_col = NULL,
   joint_exclude = c("Total", "total"),
@@ -69,22 +72,34 @@ Internally capped relative to the number of fitted age bins
 \item{basis}{Spline basis type for `mgcv::s()` (default `"tp"`).}
 
 \item{decouple_infant}{Logical. When a group includes a separate `< 1` infant
-bin alongside `1+` bins, bridge infancy continuously to the first `1+`
-observation using a ridge-penalized random effect `s(z_inf, bs = "re")`
-while clamping the `1+` smooth at that first `1+` midpoint? (default `TRUE`).
-Automatically disabled for groups without a `< 1` bin.}
+bin alongside `1+` bins, bridge infancy smoothly to the first `1+`
+observation using a quadratic ridge-penalized random effect
+`s(z_inf, bs = "re", sp = infant_sp)`? (default `TRUE`). Automatically
+disabled for groups without a `< 1` bin.}
 
 \item{infant_sp}{Positive numeric ridge smoothing parameter for the infant
-bridge `s(z_inf, bs = "re", sp = infant_sp)` (default `2`). Larger values
-shrink sparse infant deviations more tightly toward the early-childhood
-smooth level (`s_1p(x1_anchor)`), preserving the standard's infant-to-child
-mortality drop.}
+bridge (default `2`). Larger values shrink sparse/zero infant deviations
+more tightly toward the standard's infant-to-child mortality drop.}
+
+\item{check_infant}{Logical. Enforce that predicted mortality declines from
+age `< 1` to age `1` and exceeds the childhood minimum (`1-15`) by at least
+`min_infant_drop` log-units? When a smooth candidate violates this check
+(e.g., due to `D_0 = 0` with large exposure), it is automatically refit
+with stronger infant ridge shrinkage before falling back (default `TRUE`).}
+
+\item{min_infant_drop}{Minimum required drop on the log-mortality scale
+between age `< 1` and the minimum in ages `1-15` (default `0.5`).}
 
 \item{min_deaths_for_smooth}{Minimum total deaths required to attempt a smooth
 age term before falling back to Brass (default `250`).}
 
+\item{min_young_deaths}{Minimum deaths below `monotone_age` (in ages `1+`)
+required for `garm_two_regime` to estimate a separate young-age smooth in
+automatic selection (default `50`).}
+
 \item{monotone_age}{Numeric age above which predicted mortality must be
-non-decreasing, and the regime boundary for `garm_two_regime` (default `50`).}
+non-decreasing, and the center of the C1 transition for `garm_two_regime`
+(default `50`).}
 
 \item{joint_col}{Optional single column name in `by` across which sibling
 strata can share a common smooth age shape (e.g., `"nativity"`).}
@@ -109,14 +124,16 @@ An S3 object of class `"garmort_fits"` containing:
   - `diagnostics`: `data.table` with per-group model selection and check results.
   - `group_dict`: `data.table` mapping `.grp_id` to `by` columns.
   - `meta`: List of metadata (`by`, `std_by`, `pred_ages`, `monotone_age`,
-    `decouple_infant`, `infant_sp`, etc.).
+    `decouple_infant`, `infant_sp`, `check_infant`, etc.).
 }
 \description{
 Fits negative binomial relational mortality models to death counts (`Dx`) and
-exposures (`Ex`) against a reference standard, with automated BIC selection,
-continuous infant-to-child boundary bridging via ridge-penalized random effects,
-two-regime smoothing across `monotone_age`, post-fit demographic plausibility
-checks (non-decreasing mortality past `monotone_age`), optional joint
-shared-shape pooling across sibling strata, manual model overrides, and
-cross-platform parallel execution.
+exposures (`Ex`) against a reference standard, using a TOPALS-style offset
+(`offset(log(Ex) + log_mx_std)`) for all smooth models, automated BIC
+selection, C1-smooth infant-to-child boundary bridging via ridge-penalized
+random effects, C1-smooth two-regime smoothing across `monotone_age`,
+upper-age boundary clamping, post-fit demographic plausibility checks
+(non-decreasing mortality past `monotone_age` and infant-to-child mortality
+decline), optional joint shared-shape pooling across sibling strata, manual
+model overrides, and cross-platform parallel execution.
 }
