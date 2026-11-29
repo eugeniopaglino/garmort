@@ -1,12 +1,14 @@
-# Internal helper: build infant-decoupling and two-regime age covariates
-add_age_regime_vars <- function(dt, split_age = 50, decouple_infant = TRUE) {
-  if (isTRUE(decouple_infant)) {
+# Internal helper: build continuous infant-bridge and two-regime age covariates
+add_age_regime_vars <- function(dt, split_age = 50, decouple_infant = TRUE,
+                                x0_anchor = 0.2, x1_anchor = 3.0) {
+  if (isTRUE(decouple_infant) && x1_anchor > x0_anchor) {
+    span <- x1_anchor - x0_anchor
     dt[, `:=`(
-      z_inf   = as.numeric(x < 1),
-      w_1p    = as.numeric(x >= 1),
-      x_1p    = data.table::fifelse(x < 1, 1, x),
-      w_young = as.numeric(x >= 1 & x < split_age),
-      x_young = pmin(pmax(x, 1), split_age),
+      z_inf   = pmin(1, pmax(0, (x1_anchor - x) / span)),
+      w_1p    = 1,
+      x_1p    = pmax(x, x1_anchor),
+      w_young = as.numeric(x < split_age),
+      x_young = pmin(pmax(x, x1_anchor), split_age),
       w_old   = as.numeric(x >= split_age),
       x_old   = pmax(x, split_age)
     )]
@@ -29,11 +31,11 @@ add_age_regime_vars <- function(dt, split_age = 50, decouple_infant = TRUE) {
 #'
 #' Fits negative binomial relational mortality models to death counts (`Dx`) and
 #' exposures (`Ex`) against a reference standard, with automated BIC selection,
-#' infant boundary decoupling via ridge-penalized random effects, two-regime
-#' smoothing across `monotone_age`, post-fit demographic plausibility checks
-#' (non-decreasing mortality past `monotone_age`), optional joint shared-shape
-#' pooling across sibling strata, manual model overrides, and cross-platform
-#' parallel execution.
+#' continuous infant-to-child boundary bridging via ridge-penalized random effects,
+#' two-regime smoothing across `monotone_age`, post-fit demographic plausibility
+#' checks (non-decreasing mortality past `monotone_age`), optional joint
+#' shared-shape pooling across sibling strata, manual model overrides, and
+#' cross-platform parallel execution.
 #'
 #' @param data A `data.table` (or data.frame) of observed mortality counts.
 #' @param standard A `data.table` (or data.frame) of reference standard rates
@@ -61,9 +63,15 @@ add_age_regime_vars <- function(dt, split_age = 50, decouple_infant = TRUE) {
 #'   (`max(4L, floor(0.45 * n_bins))`) to prevent spline ringing.
 #' @param basis Spline basis type for `mgcv::s()` (default `"tp"`).
 #' @param decouple_infant Logical. When a group includes a separate `< 1` infant
-#'   bin alongside `1+` bins, decouple infancy using a ridge-penalized random
-#'   effect `s(z_inf, bs = "re")` and restrict the smooth to ages `1+`?
-#'   (default `TRUE`). Automatically disabled for groups without a `< 1` bin.
+#'   bin alongside `1+` bins, bridge infancy continuously to the first `1+`
+#'   observation using a ridge-penalized random effect `s(z_inf, bs = "re")`
+#'   while clamping the `1+` smooth at that first `1+` midpoint? (default `TRUE`).
+#'   Automatically disabled for groups without a `< 1` bin.
+#' @param infant_sp Positive numeric ridge smoothing parameter for the infant
+#'   bridge `s(z_inf, bs = "re", sp = infant_sp)` (default `2`). Larger values
+#'   shrink sparse infant deviations more tightly toward the early-childhood
+#'   smooth level (`s_1p(x1_anchor)`), preserving the standard's infant-to-child
+#'   mortality drop.
 #' @param min_deaths_for_smooth Minimum total deaths required to attempt a smooth
 #'   age term before falling back to Brass (default `250`).
 #' @param monotone_age Numeric age above which predicted mortality must be
@@ -74,8 +82,8 @@ add_age_regime_vars <- function(dt, split_age = 50, decouple_infant = TRUE) {
 #'   exclude from joint pooling (e.g., `"total"` or `"Total"`).
 #' @param force_models Optional `data.table` specifying manual overrides. Must
 #'   contain a `forced_model` column (one of `"garm_two_regime"`,
-#'   `"garm_flexible"`, `"garm_monotonic"`, `"gam_kannisto"`, `"garm_joint"`,
-#'   `"brass"`) and one or more columns from `by`.
+#'   `"garm_flexible"`, `"gam_kannisto"`, `"garm_joint"`, `"brass"`) and one or
+#'   more columns from `by`.
 #' @param workers Integer number of parallel workers (default `1L`). Values > 1
 #'   use `future.apply` with a cross-platform `multisession` plan.
 #' @param progress Logical. Display a progress bar / status messages when
@@ -85,10 +93,10 @@ add_age_regime_vars <- function(dt, split_age = 50, decouple_infant = TRUE) {
 #'   - `diagnostics`: `data.table` with per-group model selection and check results.
 #'   - `group_dict`: `data.table` mapping `.grp_id` to `by` columns.
 #'   - `meta`: List of metadata (`by`, `std_by`, `pred_ages`, `monotone_age`,
-#'     `decouple_infant`, etc.).
+#'     `decouple_infant`, `infant_sp`, etc.).
 #' @importFrom data.table as.data.table copy rbindlist setnames setorder fcase fifelse
 #' @importFrom mgcv gam s nb
-#' @importFrom stats BIC coef predict lm qlogis plogis quasipoisson median as.formula
+#' @importFrom stats BIC coef predict lm qlogis plogis median as.formula
 #' @importFrom utils txtProgressBar setTxtProgressBar
 #' @export
 fit_mortality_models <- function(data,
@@ -105,6 +113,7 @@ fit_mortality_models <- function(data,
                                  dof = 7L,
                                  basis = "tp",
                                  decouple_infant = TRUE,
+                                 infant_sp = 2,
                                  min_deaths_for_smooth = 250,
                                  monotone_age = 50,
                                  joint_col = NULL,
@@ -112,6 +121,10 @@ fit_mortality_models <- function(data,
                                  force_models = NULL,
                                  workers = 1L,
                                  progress = TRUE) {
+  
+  if (!is.numeric(infant_sp) || length(infant_sp) != 1L || !is.finite(infant_sp) || infant_sp <= 0) {
+    stop("`infant_sp` must be a single positive finite number.")
+  }
   
   dt <- data.table::copy(data.table::as.data.table(data))
   std <- data.table::copy(data.table::as.data.table(standard))
@@ -210,7 +223,9 @@ fit_mortality_models <- function(data,
                              pred_grid,
                              model_name,
                              kannisto_tail = FALSE,
-                             has_inf_bin = FALSE) {
+                             has_inf_bin = FALSE,
+                             x0_anchor = 0.2,
+                             x1_anchor = 3.0) {
     if (is.null(fit_obj) || inherits(fit_obj, "error")) {
       return(list(ok = FALSE, converged = FALSE, monotone_ok = FALSE,
                   n_violations = NA_integer_, bic = NA_real_, edf = NA_real_,
@@ -228,7 +243,7 @@ fit_mortality_models <- function(data,
                   fit = NULL, model = model_name))
     }
     
-    # Optional Kannisto tail blending for gam_kannisto / garm_monotonic
+    # Optional Kannisto tail blending for gam_kannisto
     kannisto_mod <- NULL
     if (isTRUE(kannisto_tail)) {
       mx_p <- exp(preds)
@@ -265,6 +280,8 @@ fit_mortality_models <- function(data,
       model = model_name,
       kannisto_mod = kannisto_mod,
       has_inf_bin = isTRUE(has_inf_bin),
+      x0_anchor = x0_anchor,
+      x1_anchor = x1_anchor,
       split_age = monotone_age
     )
     
@@ -315,20 +332,24 @@ fit_mortality_models <- function(data,
       ))
     }
     
-    # Activate infant ridge offset only when a separate <1 bin exists alongside 1+ bins
+    # Activate continuous infant bridge only when a separate <1 bin exists alongside 1+ bins
     has_inf_bin <- isTRUE(decouple_infant) && any(sub_dt$x < 1) && any(sub_dt$x >= 1)
-    add_age_regime_vars(sub_dt, split_age = monotone_age, decouple_infant = has_inf_bin)
-    add_age_regime_vars(std_sub, split_age = monotone_age, decouple_infant = has_inf_bin)
+    x0_anchor <- if (has_inf_bin) min(sub_dt$x[sub_dt$x < 1]) else 0.2
+    x1_anchor <- if (has_inf_bin) min(sub_dt$x[sub_dt$x >= 1]) else min(sub_dt$x)
+    
+    add_age_regime_vars(sub_dt, split_age = monotone_age, decouple_infant = has_inf_bin,
+                        x0_anchor = x0_anchor, x1_anchor = x1_anchor)
+    add_age_regime_vars(std_sub, split_age = monotone_age, decouple_infant = has_inf_bin,
+                        x0_anchor = x0_anchor, x1_anchor = x1_anchor)
     
     # Dynamic dof cap relative to fitted age bins
     n_bins <- nrow(sub_dt)
     k_max  <- max(4L, as.integer(floor(0.45 * n_bins)))
-    x_1p_vals <- if (has_inf_bin) unique(sub_dt$x[sub_dt$x >= 1]) else unique(sub_dt$x)
+    x_1p_vals <- if (has_inf_bin) unique(sub_dt$x[sub_dt$x >= x1_anchor]) else unique(sub_dt$x)
     n_1p   <- length(x_1p_vals)
     k_flex <- min(as.integer(dof), k_max, max(3L, n_1p - 1L))
-    k_low  <- min(5L, k_flex)
     
-    # Anchor point-constraint inside the fitted 1+ age support
+    # Anchor point-constraint inside the fitted 1+ age support (well-determined age 50)
     pc_age <- if (monotone_age >= min(x_1p_vals) && monotone_age <= max(x_1p_vals)) {
       monotone_age
     } else {
@@ -345,13 +366,13 @@ fit_mortality_models <- function(data,
     }
     
     fit_flex <- function(d, k_val = k_flex, sel = TRUE, use_inf = has_inf_bin, pc_val = pc_age) {
-      n_u <- if (use_inf) length(unique(d$x[d$x >= 1])) else length(unique(d$x))
+      n_u <- if (use_inf) length(unique(d$x_1p)) else length(unique(d$x))
       if (n_u < 4L) return(NULL)
       k_use <- min(as.integer(k_val), max(3L, n_u - 1L))
       fml <- if (isTRUE(use_inf)) {
         stats::as.formula(paste0(
-          "Dx ~ 1 + log_mx_std + s(z_inf, bs = 're', sp = 2) + ",
-          "s(x_1p, k = ", k_use, ", bs = '", basis, "', by = w_1p, pc = ", pc_val, ") + ",
+          "Dx ~ 1 + log_mx_std + s(z_inf, bs = 're', sp = ", infant_sp, ") + ",
+          "s(x_1p, k = ", k_use, ", bs = '", basis, "', pc = ", pc_val, ") + ",
           "offset(log(Ex))"
         ))
       } else {
@@ -366,14 +387,14 @@ fit_mortality_models <- function(data,
     }
     
     fit_two_regime <- function(d, sel = TRUE, use_inf = has_inf_bin) {
-      y_vals <- if (use_inf) unique(d$x[d$x >= 1 & d$x < monotone_age]) else unique(d$x[d$x < monotone_age])
+      y_vals <- if (use_inf) unique(d$x[d$x >= x1_anchor & d$x < monotone_age]) else unique(d$x[d$x < monotone_age])
       o_vals <- unique(d$x[d$x >= monotone_age])
       if (length(y_vals) < 4L || length(o_vals) < 4L) return(NULL)
       
       k_young <- min(k_flex, max(3L, as.integer(floor(0.6 * length(y_vals)))))
       k_old   <- min(4L, max(3L, length(o_vals) - 3L))
       
-      inf_term <- if (isTRUE(use_inf)) "s(z_inf, bs = 're', sp = 2) + " else ""
+      inf_term <- if (isTRUE(use_inf)) paste0("s(z_inf, bs = 're', sp = ", infant_sp, ") + ") else ""
       fml <- stats::as.formula(paste0(
         "Dx ~ 1 + log_mx_std + ", inf_term,
         "s(x_young, k = ", k_young, ", bs = '", basis, "', by = w_young, pc = ", monotone_age, ") + ",
@@ -384,20 +405,6 @@ fit_mortality_models <- function(data,
         mgcv::gam(fml, family = mgcv::nb(), data = d, method = "REML", select = sel),
         error = function(e) NULL
       )
-    }
-    
-    fit_monotonic <- function(d) {
-      if (requireNamespace("scam", quietly = TRUE)) {
-        m <- tryCatch(
-          suppressWarnings(
-            scam::scam(Dx ~ 1 + log_mx_std + s(x, k = k_low, bs = "mpi") + offset(log(Ex)),
-                       family = stats::quasipoisson(), data = d)
-          ),
-          error = function(e) NULL
-        )
-        if (!is.null(m)) return(m)
-      }
-      fit_flex(d, k_val = k_low, sel = TRUE, use_inf = has_inf_bin, pc_val = pc_age)
     }
     
     fit_joint <- function() {
@@ -411,10 +418,13 @@ fit_mortality_models <- function(data,
       if (nrow(j_dt) < 6L) return(NULL)
       
       has_inf_j <- isTRUE(decouple_infant) && any(j_dt$x < 1) && any(j_dt$x >= 1)
-      add_age_regime_vars(j_dt, split_age = monotone_age, decouple_infant = has_inf_j)
+      x0_j <- if (has_inf_j) min(j_dt$x[j_dt$x < 1]) else 0.2
+      x1_j <- if (has_inf_j) min(j_dt$x[j_dt$x >= 1]) else min(j_dt$x)
+      add_age_regime_vars(j_dt, split_age = monotone_age, decouple_infant = has_inf_j,
+                          x0_anchor = x0_j, x1_anchor = x1_j)
       j_dt[, (joint_col) := as.factor(get(joint_col))]
       
-      x_1p_j <- if (has_inf_j) unique(j_dt$x[j_dt$x >= 1]) else unique(j_dt$x)
+      x_1p_j <- if (has_inf_j) unique(j_dt$x_1p) else unique(j_dt$x)
       if (length(x_1p_j) < 4L) return(NULL)
       k_j <- min(k_flex, max(3L, length(x_1p_j) - 1L))
       pc_j <- if (monotone_age >= min(x_1p_j) && monotone_age <= max(x_1p_j)) {
@@ -425,8 +435,8 @@ fit_mortality_models <- function(data,
       
       fml <- if (isTRUE(has_inf_j)) {
         stats::as.formula(paste0(
-          "Dx ~ ", joint_col, " + log_mx_std + s(z_inf, bs = 're', sp = 2) + ",
-          "s(x_1p, k = ", k_j, ", bs = '", basis, "', by = w_1p, pc = ", pc_j, ") + ",
+          "Dx ~ ", joint_col, " + log_mx_std + s(z_inf, bs = 're', sp = ", infant_sp, ") + ",
+          "s(x_1p, k = ", k_j, ", bs = '", basis, "', pc = ", pc_j, ") + ",
           "offset(log(Ex))"
         ))
       } else {
@@ -440,7 +450,7 @@ fit_mortality_models <- function(data,
         error = function(e) NULL
       )
       if (is.null(fit_j)) return(NULL)
-      list(fit = fit_j, has_inf_bin = has_inf_j)
+      list(fit = fit_j, has_inf_bin = has_inf_j, x0_anchor = x0_j, x1_anchor = x1_j)
     }
     
     # --- PATH 1: MANUAL OVERRIDE ---
@@ -450,22 +460,16 @@ fit_mortality_models <- function(data,
         fm_target,
         "garm_two_regime" = eval_candidate(
           fit_two_regime(sub_dt, sel = FALSE), std_sub, "garm_two_regime",
-          has_inf_bin = has_inf_bin
+          has_inf_bin = has_inf_bin, x0_anchor = x0_anchor, x1_anchor = x1_anchor
         ),
         "garm_flexible"   = eval_candidate(
           fit_flex(sub_dt, k_flex, sel = FALSE), std_sub, "garm_flexible",
-          has_inf_bin = has_inf_bin
+          has_inf_bin = has_inf_bin, x0_anchor = x0_anchor, x1_anchor = x1_anchor
         ),
-        "garm_monotonic"  = {
-          m_fit <- fit_monotonic(sub_dt)
-          eval_candidate(
-            m_fit, std_sub, "garm_monotonic", kannisto_tail = TRUE,
-            has_inf_bin = !inherits(m_fit, "scam") && has_inf_bin
-          )
-        },
         "gam_kannisto"    = eval_candidate(
           fit_flex(sub_dt, k_flex, sel = TRUE), std_sub, "gam_kannisto",
-          kannisto_tail = TRUE, has_inf_bin = has_inf_bin
+          kannisto_tail = TRUE, has_inf_bin = has_inf_bin,
+          x0_anchor = x0_anchor, x1_anchor = x1_anchor
         ),
         "garm_joint"      = {
           j_pack <- fit_joint()
@@ -473,9 +477,11 @@ fit_mortality_models <- function(data,
             eval_candidate(NULL, std_sub, "garm_joint")
           } else {
             std_j <- data.table::copy(std_sub)
-            add_age_regime_vars(std_j, split_age = monotone_age, decouple_infant = j_pack$has_inf_bin)
+            add_age_regime_vars(std_j, split_age = monotone_age, decouple_infant = j_pack$has_inf_bin,
+                                x0_anchor = j_pack$x0_anchor, x1_anchor = j_pack$x1_anchor)
             std_j[, (joint_col) := factor(get(joint_col), levels = levels(j_pack$fit$model[[joint_col]]))]
-            eval_candidate(j_pack$fit, std_j, "garm_joint", has_inf_bin = j_pack$has_inf_bin)
+            eval_candidate(j_pack$fit, std_j, "garm_joint", has_inf_bin = j_pack$has_inf_bin,
+                           x0_anchor = j_pack$x0_anchor, x1_anchor = j_pack$x1_anchor)
           }
         },
         "brass"           = eval_candidate(fit_brass(sub_dt), std_sub, "brass", has_inf_bin = FALSE),
@@ -509,17 +515,20 @@ fit_mortality_models <- function(data,
       ))
     }
     
-    # Stage A: Evaluate true Negative Binomial candidates on comparable BIC
+    # Evaluate Negative Binomial candidates on comparable BIC
     flex_fit <- fit_flex(sub_dt, k_flex, sel = TRUE)
     two_reg_fit <- fit_two_regime(sub_dt, sel = TRUE)
     
     nb_candidates <- list(
       garm_two_regime = eval_candidate(two_reg_fit, std_sub, "garm_two_regime",
-                                       has_inf_bin = has_inf_bin),
+                                       has_inf_bin = has_inf_bin,
+                                       x0_anchor = x0_anchor, x1_anchor = x1_anchor),
       garm_flexible   = eval_candidate(flex_fit, std_sub, "garm_flexible",
-                                       has_inf_bin = has_inf_bin),
+                                       has_inf_bin = has_inf_bin,
+                                       x0_anchor = x0_anchor, x1_anchor = x1_anchor),
       gam_kannisto    = eval_candidate(flex_fit, std_sub, "gam_kannisto",
-                                       kannisto_tail = TRUE, has_inf_bin = has_inf_bin),
+                                       kannisto_tail = TRUE, has_inf_bin = has_inf_bin,
+                                       x0_anchor = x0_anchor, x1_anchor = x1_anchor),
       brass           = res_brass
     )
     
@@ -527,15 +536,16 @@ fit_mortality_models <- function(data,
       j_pack <- fit_joint()
       if (!is.null(j_pack)) {
         std_j <- data.table::copy(std_sub)
-        add_age_regime_vars(std_j, split_age = monotone_age, decouple_infant = j_pack$has_inf_bin)
+        add_age_regime_vars(std_j, split_age = monotone_age, decouple_infant = j_pack$has_inf_bin,
+                            x0_anchor = j_pack$x0_anchor, x1_anchor = j_pack$x1_anchor)
         std_j[, (joint_col) := factor(get(joint_col), levels = levels(j_pack$fit$model[[joint_col]]))]
         nb_candidates$garm_joint <- eval_candidate(
-          j_pack$fit, std_j, "garm_joint", has_inf_bin = j_pack$has_inf_bin
+          j_pack$fit, std_j, "garm_joint", has_inf_bin = j_pack$has_inf_bin,
+          x0_anchor = j_pack$x0_anchor, x1_anchor = j_pack$x1_anchor
         )
       }
     }
     
-    # Check if any smooth NB model converged and passed 50+ monotonicity
     smooth_nb <- setdiff(names(nb_candidates), "brass")
     valid_smooth <- smooth_nb[vapply(nb_candidates[smooth_nb], function(x) isTRUE(x$ok), logical(1))]
     
@@ -552,24 +562,12 @@ fit_mortality_models <- function(data,
       } else {
         "fallback_checks_or_bic"
       }
+    } else if (isTRUE(res_brass$ok)) {
+      best <- res_brass
+      reason <- "brass_monotonic_fallback"
     } else {
-      # Stage B: Unconstrained smooth NB models failed 50+ monotonicity;
-      # try shape-restricted monotonic spline (with Kannisto tail) vs. Brass
-      m_fit <- fit_monotonic(sub_dt)
-      res_mono <- eval_candidate(
-        m_fit, std_sub, "garm_monotonic", kannisto_tail = TRUE,
-        has_inf_bin = !inherits(m_fit, "scam") && has_inf_bin
-      )
-      if (isTRUE(res_mono$ok)) {
-        best <- res_mono
-        reason <- "monotonic_spline_fallback"
-      } else if (isTRUE(res_brass$ok)) {
-        best <- res_brass
-        reason <- "brass_monotonic_fallback"
-      } else {
-        best <- res_brass
-        reason <- "all_checks_failed_brass_fallback"
-      }
+      best <- res_brass
+      reason <- "all_checks_failed_brass_fallback"
     }
     
     list(
@@ -642,6 +640,7 @@ fit_mortality_models <- function(data,
         pred_ages = pred_ages,
         monotone_age = monotone_age,
         decouple_infant = decouple_infant,
+        infant_sp = infant_sp,
         joint_col = joint_col
       )
     ),
@@ -720,9 +719,12 @@ predict_mortality_rates <- function(object,
     }
     nd[, Ex := 1]
     
-    # Populate infant-decoupling & two-regime covariates matching the fitted model
+    # Populate continuous infant-bridge & two-regime covariates matching the fitted model
     split_age <- if (!is.null(fit_wrap$split_age)) fit_wrap$split_age else object$meta$monotone_age
-    add_age_regime_vars(nd, split_age = split_age, decouple_infant = isTRUE(fit_wrap$has_inf_bin))
+    x0_anchor <- if (!is.null(fit_wrap$x0_anchor)) fit_wrap$x0_anchor else 0.2
+    x1_anchor <- if (!is.null(fit_wrap$x1_anchor)) fit_wrap$x1_anchor else 3.0
+    add_age_regime_vars(nd, split_age = split_age, decouple_infant = isTRUE(fit_wrap$has_inf_bin),
+                        x0_anchor = x0_anchor, x1_anchor = x1_anchor)
     
     eng <- fit_wrap$engine
     if (!is.null(joint_col) && joint_col %in% names(g_row)) {
@@ -735,16 +737,9 @@ predict_mortality_rates <- function(object,
     
     # Point estimates via lpmatrix (cleanly excludes offset)
     Xp <- stats::predict(eng, newdata = nd, type = "lpmatrix")
-    b_raw <- as.numeric(if (!is.null(stats::coef(eng))) stats::coef(eng) else eng$coefficients)
-    if (length(b_raw) == 0L && !is.null(eng$coefficients)) {
-      b_raw <- as.numeric(eng$coefficients)
-    }
-    
-    is_scam <- inherits(eng, "scam") && !is.null(eng$p.ident)
-    b_hat <- b_raw
-    if (is_scam) {
-      p_id <- eng$p.ident
-      b_hat[p_id] <- exp(b_hat[p_id])
+    b_hat <- as.numeric(if (!is.null(stats::coef(eng))) stats::coef(eng) else eng$coefficients)
+    if (length(b_hat) == 0L && !is.null(eng$coefficients)) {
+      b_hat <- as.numeric(eng$coefficients)
     }
     eta_hat <- as.numeric(Xp %*% b_hat)
     mx_hat <- exp(eta_hat)
@@ -770,16 +765,10 @@ predict_mortality_rates <- function(object,
     est_list[[i]] <- est_dt
     
     # Posterior simulations
-    if (n_sim > 0L && length(b_raw) > 0L && !is.null(eng$Vp) &&
-        all(dim(eng$Vp) == c(length(b_raw), length(b_raw)))) {
-      beta_sims <- MASS::mvrnorm(n_sim, mu = b_raw, Sigma = eng$Vp)
+    if (n_sim > 0L && length(b_hat) > 0L && !is.null(eng$Vp) &&
+        all(dim(eng$Vp) == c(length(b_hat), length(b_hat)))) {
+      beta_sims <- MASS::mvrnorm(n_sim, mu = b_hat, Sigma = eng$Vp)
       if (is.null(dim(beta_sims))) beta_sims <- matrix(beta_sims, nrow = 1L)
-      if (is_scam) {
-        p_id <- eng$p.ident
-        dev_p <- sweep(beta_sims[, p_id, drop = FALSE], 2L, b_raw[p_id], "-")
-        dev_p <- pmin(pmax(dev_p, -2.5), 2.5)
-        beta_sims[, p_id] <- exp(sweep(dev_p, 2L, b_raw[p_id], "+"))
-      }
       
       eta_sims <- Xp %*% t(beta_sims)
       eta_sims <- eta_hat + pmin(pmax(eta_sims - eta_hat, -2.5), 2.5)

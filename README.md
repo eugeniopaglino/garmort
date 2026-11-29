@@ -9,10 +9,10 @@
 ## Key Features
 
 * **Reference Standard Construction (`build_standard()`):** Smooths reference mortality schedules (e.g., HMD) with penalized thin-plate splines, extrapolates/blends old ages with a Kannisto logistic tail, and enforces non-decreasing mortality past age 50.
-* **Count-Based Relational GAM Modeling (`fit_mortality_models()`):** Models death counts (`Dx`) with negative binomial likelihoods and log-exposure offsets (`offset(log(Ex))`) directly across `data.table` grouping columns (`by`).
-* **Automated Plausibility Checks & Fallback Ladder:** Evaluates candidate models and verifies convergence plus non-decreasing mortality past age 50 (`monotone_age = 50`). Automatically selects among:
-  1. `garm_flexible` — Relational GAM with penalized age spline
-  2. `garm_monotonic` — Shape-restricted monotonic spline (`scam`, if installed) or low-`k` penalized GAM
+* **Count-Based Relational GAM Modeling (`fit_mortality_models()`):** Models death counts (`Dx`) with negative binomial likelihoods and log-exposure offsets (`offset(log(Ex))`) directly across `data.table` grouping columns (`by`), using a continuous ridge-penalized infant bridge (`decouple_infant = TRUE`, `infant_sp = 2`) and dynamic spline basis capping (`dof = 7L`).
+* **Automated Plausibility Checks & Fallback Ladder:** Evaluates negative binomial candidate models on comparable BIC and verifies convergence plus non-decreasing mortality past age 50 (`monotone_age = 50`). Automatically selects among:
+  1. `garm_two_regime` — Two-regime relational GAM splitting ages `1–49` and `50+` continuously at `monotone_age` (`pc = 50`, `k_old <= 4`)
+  2. `garm_flexible` — Relational GAM with a penalized `1+` age spline and continuous infant bridge
   3. `gam_kannisto` — Relational GAM blended into a Kannisto old-age tail
   4. `garm_joint` — Shared-shape relational GAM pooling sibling strata (e.g., across `nativity`)
   5. `brass` — Two-parameter relational model (`~ 1 + log_mx_std`) for sparse count series
@@ -29,10 +29,10 @@ Install the development version directly from GitHub:
 remotes::install_github("eugeniopaglino/garmort")
 ```
 
-Optional packages enabling monotonic spline fallbacks, cross-platform parallel workers, parallel progress bars, and diagnostic plots:
+Optional packages enabling cross-platform parallel workers, parallel progress bars, and diagnostic plots:
 
 ```r
-install.packages(c("scam", "future", "future.apply", "progressr", "ggplot2"))
+install.packages(c("future", "future.apply", "progressr", "ggplot2"))
 ```
 
 ## Quick Start

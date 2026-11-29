@@ -19,7 +19,7 @@
 #'   - `diagnostics`: `data.table` with per-group method used and monotonicity check results.
 #' @importFrom data.table as.data.table copy rbindlist setnames fcase
 #' @importFrom mgcv gam s
-#' @importFrom stats lm predict qlogis plogis
+#' @importFrom stats lm predict qlogis plogis isoreg
 #' @export
 build_standard <- function(data,
                            age_col = "x",
@@ -71,18 +71,17 @@ build_standard <- function(data,
         pred_dt[, log_mx_smooth := pred_low]
         method_used <- "gam_tp_low_k"
         chk <- chk_low
-      } else if (requireNamespace("scam", quietly = TRUE)) {
-        # Fallback 2: monotonic increasing tail via scam on >= monotone_age
-        fit_scam <- tryCatch(
-          scam::scam(.log_mx ~ s(.x, k = k_low, bs = "mpi"), data = sub_dt[.x >= monotone_age]),
-          error = function(e) NULL
-        )
-        if (!is.null(fit_scam)) {
-          idx_hi <- pred_dt$.x >= monotone_age
-          pred_dt[idx_hi, log_mx_smooth := as.numeric(stats::predict(fit_scam, newdata = pred_dt[idx_hi]))]
-          method_used <- "gam_plus_scam_mpi"
-          chk <- check_monotonicity(pred_dt$.x, pred_dt$log_mx_smooth, min_age = monotone_age)
+      } else {
+        # Fallback 2: isotonic non-decreasing projection on >= monotone_age
+        pred_dt[, log_mx_smooth := pred_low]
+        idx_hi <- which(pred_dt$.x >= monotone_age)
+        if (length(idx_hi) >= 2L) {
+          ord_hi <- idx_hi[order(pred_dt$.x[idx_hi])]
+          iso <- stats::isoreg(pred_dt$log_mx_smooth[ord_hi])
+          pred_dt[ord_hi, log_mx_smooth := iso$yf]
         }
+        method_used <- "gam_tp_low_k_isoreg"
+        chk <- check_monotonicity(pred_dt$.x, pred_dt$log_mx_smooth, min_age = monotone_age)
       }
     }
     

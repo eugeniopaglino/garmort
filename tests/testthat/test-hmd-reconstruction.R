@@ -252,8 +252,7 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
     # =========================================================================
     # Plot C: Cross-Model Diagnostic Comparison (hmd_model_comparison.pdf)
     # =========================================================================
-    model_list <- c("garm_two_regime", "garm_flexible", "gam_kannisto",
-                    "garm_monotonic", "brass")
+    model_list <- c("garm_two_regime", "garm_flexible", "gam_kannisto", "brass")
     all_keys <- unique(hmd$abridged[, .(country, year, sex)])
     auto_map <- fits$diagnostics[, .(country, year, sex, auto_model = selected_model)]
     
@@ -320,35 +319,41 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
     )
     mod_comp[, x := fifelse(age == 0L, 0.2, age + 0.5)]
     
-    # Build per-panel annotation (e0 diff, e1 diff, EDF, BIC, monotonicity, [AUTO])
+    # Build clean per-panel annotations and auto-selection flags
     err_summary <- mod_comp[age %in% c(0L, 1L), .(
       e0_diff = ex_s[age == 0L] - ex_true[age == 0L],
       e1_diff = ex_s[age == 1L] - ex_true[age == 1L]
     ), by = .(country, year, sex, series, model)]
     
     panel_info <- merge(
-      mod_diag[, .(country, year, sex, series, model, bic, edf, monotone_ok)],
+      mod_diag[, .(country, year, sex, series, model, bic, edf, monotone_ok, n_violations)],
       err_summary,
       by = c("country", "year", "sex", "series", "model"),
       all.x = TRUE
     )
     panel_info <- merge(panel_info, auto_map, by = c("country", "year", "sex"), all.x = TRUE)
-    panel_info[, label := sprintf(
-      "e0:%+.2f | e1:%+.2f | edf:%.1f | mono:%s%s",
-      e0_diff, e1_diff, edf,
-      fifelse(isTRUE(monotone_ok) | monotone_ok == TRUE, "OK", "FAIL"),
-      fifelse(as.character(model) == auto_model, " [AUTO]", "")
+    panel_info[, `:=`(
+      is_auto = (as.character(model) == auto_model),
+      mono_ok_flag = (!is.na(monotone_ok) & monotone_ok),
+      mono_txt = fifelse(
+        !is.na(monotone_ok) & monotone_ok,
+        "50+ mono: OK",
+        sprintf("50+ mono: FAIL (%d)", n_violations)
+      )
+    )]
+    panel_info[, stat_label := sprintf(
+      "e0: %+.2f | e1: %+.2f | EDF: %.1f\n%s",
+      e0_diff, e1_diff, edf, mono_txt
     )]
     
     model_colors <- c(
       "garm_two_regime" = "#1b9e77",
       "garm_flexible"   = "#d95f02",
       "gam_kannisto"    = "#7570b3",
-      "garm_monotonic"  = "#e7298a",
       "brass"           = "#666666"
     )
     
-    grDevices::pdf(file.path(plot_dir, "hmd_model_comparison.pdf"), width = 12, height = 11)
+    grDevices::pdf(file.path(plot_dir, "hmd_model_comparison.pdf"), width = 12, height = 10)
     
     # Pages 1..K: One page per test dataset (model ~ sex)
     for (ser in series_levels) {
@@ -356,8 +361,18 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
       sub_true <- comp_plot[series == ser & mx_true > 0]
       sub_obs  <- obs_plot[series == ser & mx_obs > 0]
       sub_lbl  <- panel_info[series == ser]
+      sub_auto <- copy(sub_lbl[is_auto == TRUE])
+      sub_auto[, `:=`(
+        xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf,
+        x_badge = Inf, y_badge = -Inf, badge = "SELECTED (AUTO)"
+      )]
       
       p_ser <- ggplot2::ggplot() +
+        ggplot2::geom_rect(
+          data = sub_auto,
+          ggplot2::aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+          fill = "#FFF7DC", color = "#2C3E50", linewidth = 0.85, inherit.aes = FALSE
+        ) +
         ggplot2::geom_line(
           data = sub_est[mx_std > 0],
           ggplot2::aes(x = x, y = log(mx_std)),
@@ -371,7 +386,7 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
         ggplot2::geom_line(
           data = sub_est,
           ggplot2::aes(x = x, y = log(mx_s), color = model),
-          linewidth = 0.9
+          linewidth = 0.95
         ) +
         ggplot2::geom_point(
           data = sub_obs,
@@ -379,9 +394,21 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
           color = "black", size = 1.4, alpha = 0.75
         ) +
         ggplot2::geom_text(
-          data = sub_lbl,
-          ggplot2::aes(x = 2, y = -0.3, label = label),
-          hjust = 0, vjust = 1, size = 2.7, color = "grey15"
+          data = sub_lbl[mono_ok_flag == TRUE],
+          ggplot2::aes(x = -Inf, y = Inf, label = stat_label),
+          hjust = -0.04, vjust = 1.15, size = 2.75, lineheight = 1.05, color = "grey20"
+        ) +
+        ggplot2::geom_text(
+          data = sub_lbl[mono_ok_flag == FALSE],
+          ggplot2::aes(x = -Inf, y = Inf, label = stat_label),
+          hjust = -0.04, vjust = 1.15, size = 2.75, lineheight = 1.05,
+          color = "#B22222", fontface = "bold"
+        ) +
+        ggplot2::geom_label(
+          data = sub_auto,
+          ggplot2::aes(x = x_badge, y = y_badge, label = badge),
+          hjust = 1.05, vjust = -0.35, size = 2.6, fontface = "bold",
+          fill = "#2C3E50", color = "white", linewidth = 0, inherit.aes = FALSE
         ) +
         ggplot2::facet_grid(model ~ sex) +
         ggplot2::scale_color_manual(values = model_colors, guide = "none") +
@@ -391,57 +418,110 @@ test_that("HMD abridged counts reconstruct single-year rates and life tables acc
         ) +
         ggplot2::labs(
           title = paste("Model Comparison on HMD Series:", ser),
-          subtitle = "Colored solid = Modeled | Dashed black = True 1x1 HMD | Dotted grey = Standard",
+          subtitle = paste(
+            "Shaded panel = Auto-selected model | Colored = Modeled | Dashed = True 1x1 HMD | Dotted = Standard\n",
+            "50+ mono = non-decreasing mortality check for ages 50+ (FAIL disqualifies model in auto selection)"
+          ),
           x = "Age", y = "log(mx)", shape = NULL
         ) +
         ggplot2::theme_minimal(base_size = 11) +
-        ggplot2::theme(legend.position = "bottom")
+        ggplot2::theme(
+          legend.position = "bottom",
+          plot.title = ggplot2::element_text(face = "bold"),
+          plot.subtitle = ggplot2::element_text(size = 9.5, color = "grey30"),
+          plot.margin = ggplot2::margin(10, 12, 10, 12)
+        )
       
       print(p_ser)
     }
     
-    # Residual overlay page: log(mx_s) - log(mx_true) across ages 0-90
-    res_dt <- mod_comp[age <= 90L & mx_s > 0 & mx_true > 0]
-    res_dt[, log_resid := log(mx_s) - log(mx_true)]
+    # Residual overlay page: bold line for auto-selected model, dimmed for others
+    res_dt <- merge(
+      mod_comp[age <= 90L & mx_s > 0 & mx_true > 0],
+      auto_map,
+      by = c("country", "year", "sex"),
+      all.x = TRUE
+    )
+    res_dt[, `:=`(
+      log_resid = log(mx_s) - log(mx_true),
+      is_auto   = (as.character(model) == auto_model)
+    )]
+    auto_resid_lbl <- add_series(auto_map)[, .(
+      series, sex,
+      label = paste("Auto:", auto_model)
+    )]
     
     p_resid <- ggplot2::ggplot(res_dt, ggplot2::aes(x = age, y = log_resid, color = model)) +
       ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
       ggplot2::geom_vline(xintercept = 50, linetype = "dotted", color = "grey55") +
-      ggplot2::geom_line(linewidth = 0.75, alpha = 0.9) +
+      ggplot2::geom_line(
+        data = res_dt[is_auto == FALSE],
+        linewidth = 0.55, alpha = 0.45
+      ) +
+      ggplot2::geom_line(
+        data = res_dt[is_auto == TRUE],
+        linewidth = 1.2, alpha = 1.0
+      ) +
+      ggplot2::geom_label(
+        data = auto_resid_lbl,
+        ggplot2::aes(x = Inf, y = Inf, label = label),
+        hjust = 1.04, vjust = 1.2, size = 2.6, fontface = "bold",
+        fill = "#FFF7DC", color = "#2C3E50", linewidth = 0.25, inherit.aes = FALSE
+      ) +
       ggplot2::facet_grid(series ~ sex, scales = "free_y") +
       ggplot2::scale_color_manual(values = model_colors) +
       ggplot2::labs(
         title = "Log-Mortality Residuals by Model: log(mx_modeled) - log(mx_true)",
-        subtitle = "Ages 0-90; vertical dotted line marks age 50 regime boundary",
+        subtitle = "Ages 0-90; thick line = Auto-selected model; faded lines = alternatives; dotted line = age 50 boundary",
         x = "Exact Age", y = "Log-Rate Residual", color = "Model"
       ) +
       ggplot2::theme_minimal(base_size = 11) +
-      ggplot2::theme(legend.position = "bottom")
+      ggplot2::theme(
+        legend.position = "bottom",
+        plot.title = ggplot2::element_text(face = "bold"),
+        plot.subtitle = ggplot2::element_text(size = 9.5, color = "grey30"),
+        plot.margin = ggplot2::margin(10, 12, 10, 12)
+      )
     
     print(p_resid)
     
-    # Summary dot-plot page: e0 and e1 reconstruction errors by model
+    # Summary dot-plot page: e0 and e1 reconstruction errors with auto-selected row highlighted
     err_long <- melt(
       err_summary,
-      id.vars = c("series", "sex", "model"),
+      id.vars = c("country", "year", "series", "sex", "model"),
       measure.vars = c("e0_diff", "e1_diff"),
       variable.name = "metric",
       value.name = "error_yrs"
     )
     err_long[, metric := fifelse(metric == "e0_diff", "e0 Error (Years)", "e1 Error (Years)")]
     
+    auto_err_band <- add_series(auto_map)
+    auto_err_band[, model := factor(auto_model, levels = model_list)]
+    auto_err_band[, y_idx := as.numeric(model)]
+    
     p_err <- ggplot2::ggplot(err_long, ggplot2::aes(x = error_yrs, y = model, color = model, shape = metric)) +
+      ggplot2::geom_rect(
+        data = auto_err_band,
+        ggplot2::aes(xmin = -Inf, xmax = Inf, ymin = y_idx - 0.42, ymax = y_idx + 0.42),
+        fill = "#FFF7DC", color = "#C9A227", linewidth = 0.35, inherit.aes = FALSE
+      ) +
       ggplot2::geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
-      ggplot2::geom_point(size = 2.6, position = ggplot2::position_dodge(width = 0.35)) +
+      ggplot2::geom_point(size = 2.7, position = ggplot2::position_dodge(width = 0.35)) +
       ggplot2::facet_grid(series ~ sex, scales = "free_x") +
       ggplot2::scale_color_manual(values = model_colors, guide = "none") +
       ggplot2::scale_shape_manual(values = c("e0 Error (Years)" = 16, "e1 Error (Years)" = 17)) +
       ggplot2::labs(
         title = "Life Expectancy Reconstruction Error (Modeled - True HMD) Across Candidate Models",
+        subtitle = "Shaded row indicates the automatically selected model for each series and sex",
         x = "Error in Years (Modeled - True)", y = NULL, shape = NULL
       ) +
       ggplot2::theme_minimal(base_size = 11) +
-      ggplot2::theme(legend.position = "bottom")
+      ggplot2::theme(
+        legend.position = "bottom",
+        plot.title = ggplot2::element_text(face = "bold"),
+        plot.subtitle = ggplot2::element_text(size = 9.5, color = "grey30"),
+        plot.margin = ggplot2::margin(10, 12, 10, 12)
+      )
     
     print(p_err)
     grDevices::dev.off()
